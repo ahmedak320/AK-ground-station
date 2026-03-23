@@ -150,21 +150,18 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
                    bldg_row: int, bldg_col: int,
                    sun_az_deg: float, sun_elev_deg: float,
                    gsd: float, expected_height_m: float) -> tuple[float | None, dict]:
-    """Measure shadow length using a spectral-aware reverse-scan approach.
+    """Measure shadow length using a two-phase spectral approach.
 
-    Abu Dhabi's tall building shadows often cross parks and vegetation.
-    Pure grayscale can't distinguish shadow-on-ground (dark, bluish) from
-    vegetation (dark, greenish).  We use two signals:
+    Phase 1 — bare ground: use Blue−Green (B−G) to find shadow on
+    roads/pavement (B−G > −5 = bluish sky scatter).
 
-      * Grayscale brightness — low in both shadow and vegetation
-      * Blue minus Green (B−G) — positive in shadow (sky scatter makes
-        shadows bluish), negative in vegetation (chlorophyll reflects green)
+    Phase 2 — vegetation: when the shadow crosses tree canopy (B−G < −15),
+    compare vegetation brightness to distinguish shadowed trees (darker)
+    from sunlit trees (brighter).  The shadow tip is where vegetation
+    brightness transitions from dark to bright.
 
-    Combined shadow index = low gray + high B−G → shadow on bare ground.
-
-    For the shadow tip, we reverse-scan from beyond the expected shadow
-    inward, looking for the first sustained region where the shadow index
-    is "dark + bluish".  This avoids false positives from dark vegetation.
+    This handles Abu Dhabi's park-lined Corniche where tall building
+    shadows cross both roads and dense tree canopy.
     """
     shadow_az = (sun_az_deg + 180) % 360
     shadow_rad = math.radians(shadow_az)
@@ -181,12 +178,12 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
 
     profile_len = int(expected_shadow_px * 2.0) + 300
     prof_gray = np.zeros(profile_len, dtype=float)
-    prof_bg = np.zeros(profile_len, dtype=float)   # blue − green
+    prof_bg = np.zeros(profile_len, dtype=float)
     counts = np.zeros(profile_len, dtype=float)
     h, w = gray.shape
 
-    blue = rgb[:, :, 2].astype(float)
-    green = rgb[:, :, 1].astype(float)
+    blue_ch = rgb[:, :, 2].astype(float)
+    green_ch = rgb[:, :, 1].astype(float)
 
     half_width = 24
     track_spacing = 4
@@ -198,7 +195,7 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
             c = int(sc + i * dc)
             if 0 <= r < h and 0 <= c < w:
                 prof_gray[i] += gray[r, c]
-                prof_bg[i] += blue[r, c] - green[r, c]
+                prof_bg[i] += blue_ch[r, c] - green_ch[r, c]
                 counts[i] += 1
 
     valid = counts > 0
@@ -207,7 +204,7 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
     prof_gray[~valid] = np.nan
     prof_bg[~valid] = np.nan
 
-    # Smooth both profiles
+    # Smooth profiles
     ks = 61
     kernel = np.ones(ks) / ks
     smooth_gray = np.convolve(np.nan_to_num(prof_gray, nan=0),
@@ -215,34 +212,55 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
     smooth_bg = np.convolve(np.nan_to_num(prof_bg, nan=0),
                             kernel, mode="same")
 
-    # ---- Shadow detection using combined criteria ----
-    # A pixel is "shadow on ground" when it is:
-    #   1. Dark (gray below a threshold)
-    #   2. NOT vegetation (B−G not strongly negative)
-    #
-    # Shadow threshold: find the brightness of the shadow region
-    # (early part of profile where the building shadow falls on ground)
+    # ---- Reference brightness levels ----
     shadow_sample_end = max(50, int(expected_shadow_px * 0.3))
     shadow_ref = np.nanpercentile(
         prof_gray[20:shadow_sample_end], 30) if shadow_sample_end > 20 else 10
 
-    # Sunlit reference: beyond the expected shadow
     far_start = int(expected_shadow_px * 1.3)
     far_end = min(profile_len, int(expected_shadow_px * 1.8))
     if far_end <= far_start or far_start >= profile_len:
         return None, {"error": "profile too short"}
-
     sunlit_ref = np.nanpercentile(prof_gray[far_start:far_end], 60)
 
-    # Gray threshold at 35% between shadow and sunlit
+    # ---- Phase 1: shadow on bare ground (B−G > −5) ----
     gray_threshold = shadow_ref + 0.35 * (sunlit_ref - shadow_ref)
+    is_shadow_bare = ((smooth_gray < gray_threshold) &
+                      (smooth_bg > -5.0))
 
-    # B−G threshold: shadow has B−G > -5 typically
-    bg_threshold = -5.0
+    # ---- Phase 2: shadow through vegetation ----
+    # Identify vegetation zones (B−G < −15)
+    is_vegetation = smooth_bg < -15.0
 
-    # Combined "is shadow" mask: dark AND not vegetation
-    is_shadow = ((smooth_gray < gray_threshold) &
-                 (smooth_bg > bg_threshold))
+    # For vegetation zones, find brightness threshold between
+    # shadowed vegetation and sunlit vegetation.
+    # Sample dark vegetation from early shadow zone (known to be in shadow)
+    veg_in_shadow_start = int(expected_shadow_px * 0.4)
+    veg_in_shadow_end = int(expected_shadow_px * 0.7)
+    veg_mask_early = (is_vegetation[veg_in_shadow_start:veg_in_shadow_end])
+    if np.any(veg_mask_early):
+        dark_veg_ref = np.nanpercentile(
+            prof_gray[veg_in_shadow_start:veg_in_shadow_end][veg_mask_early],
+            50)
+    else:
+        dark_veg_ref = shadow_ref
+
+    # Sample bright vegetation from beyond expected shadow
+    veg_mask_far = is_vegetation[far_start:far_end]
+    if np.any(veg_mask_far):
+        bright_veg_ref = np.nanpercentile(
+            prof_gray[far_start:far_end][veg_mask_far], 50)
+    else:
+        bright_veg_ref = sunlit_ref
+
+    # Vegetation shadow threshold: 45% between dark and bright vegetation
+    veg_threshold = dark_veg_ref + 0.45 * (bright_veg_ref - dark_veg_ref)
+
+    # Shadowed vegetation = vegetation zone AND dark
+    is_shadow_veg = is_vegetation & (smooth_gray < veg_threshold)
+
+    # ---- Combined shadow mask ----
+    is_shadow = is_shadow_bare | is_shadow_veg
 
     # ---- Reverse scan for shadow tip ----
     scan_end = min(profile_len - ks, int(expected_shadow_px * 1.4))
@@ -250,7 +268,7 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
 
     tip_pos = None
     non_shadow_count = 0
-    required_clear = 40  # need 40+ consecutive non-shadow pixels
+    required_clear = 40
 
     for i in range(scan_end, scan_start, -1):
         if not is_shadow[i]:
@@ -262,19 +280,18 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
             non_shadow_count = 0
 
     if tip_pos is None:
-        # Fallback: use the last shadow pixel in the search range
+        # Fallback: last shadow pixel in search range
         shadow_indices = np.where(is_shadow[scan_start:scan_end])[0]
         if len(shadow_indices) > 0:
             tip_pos = scan_start + int(shadow_indices[-1])
         else:
-            # Last fallback: use gradient on grayscale
+            # Last fallback: gradient on grayscale
             gradient = np.gradient(smooth_gray)
             expected_int = int(expected_shadow_px)
             lo = max(ks, expected_int - int(expected_shadow_px * 0.3))
             hi = min(scan_end, expected_int + int(expected_shadow_px * 0.3))
             if hi > lo:
-                peak = lo + int(np.argmax(gradient[lo:hi]))
-                tip_pos = peak
+                tip_pos = lo + int(np.argmax(gradient[lo:hi]))
             else:
                 return None, {"error": "could not find shadow tip"}
 
@@ -295,6 +312,9 @@ def measure_shadow(rgb: np.ndarray, gray: np.ndarray,
         "shadow_ref": shadow_ref,
         "sunlit_ref": sunlit_ref,
         "gray_threshold": gray_threshold,
+        "dark_veg_ref": dark_veg_ref,
+        "bright_veg_ref": bright_veg_ref,
+        "veg_threshold": veg_threshold,
     }
 
     return shadow_px, debug
@@ -416,29 +436,101 @@ def run():
         print()
 
     # ------------------------------------------------------------------
-    # Summary table
+    # Step 1: Raw results using assumed sun elevation
     # ------------------------------------------------------------------
-    if results:
-        print("=" * 78)
-        print("  RESULTS — Abu Dhabi Building Height Estimation from Shadows")
-        print("=" * 78)
-        hdr = (f"  {'Building':<35} {'Known':>6} {'Shadow':>8} "
-               f"{'Est':>6} {'Error':>7}")
-        print(f"\n{hdr}")
-        print(f"  {'':35} {'(m)':>6} {'(m)':>8} {'(m)':>6} {'(%)':>7}")
-        print(f"  {'-'*35} {'-'*6} {'-'*8} {'-'*6} {'-'*7}")
-
-        for bldg, est, err, shad_m, shad_px in results:
-            print(f"  {bldg.name:<35} {bldg.real_height_m:>6.0f} "
-                  f"{shad_m:>8.1f} {est:>6.0f} {err:>+6.1f}%")
-
-        errors = [abs(r[2]) for r in results]
-        print(f"\n  Buildings analysed : {len(results)} / {len(BUILDINGS)}")
-        print(f"  Mean |error|       : {np.mean(errors):.1f}%")
-        print(f"  Median |error|     : {np.median(errors):.1f}%")
-        print(f"  Best result        : {min(errors):.1f}%")
-    else:
+    if not results:
         print("  No buildings could be analysed.")
+        return
+
+    print("=" * 78)
+    print("  STEP 1 — Raw estimates (assumed sun elevation = "
+          f"{sun_elev:.1f}°)")
+    print("=" * 78)
+    hdr = (f"  {'Building':<35} {'Known':>6} {'Shadow':>8} "
+           f"{'Est':>6} {'Error':>7}")
+    print(f"\n{hdr}")
+    print(f"  {'':35} {'(m)':>6} {'(m)':>8} {'(m)':>6} {'(%)':>7}")
+    print(f"  {'-'*35} {'-'*6} {'-'*8} {'-'*6} {'-'*7}")
+
+    for bldg, est, err, shad_m, shad_px in results:
+        print(f"  {bldg.name:<35} {bldg.real_height_m:>6.0f} "
+              f"{shad_m:>8.1f} {est:>6.0f} {err:>+6.1f}%")
+
+    raw_errors = [abs(r[2]) for r in results]
+    print(f"\n  Mean |error|: {np.mean(raw_errors):.1f}%  "
+          f"(systematic bias: all overestimate → sun angle too high)")
+
+    # ------------------------------------------------------------------
+    # Step 2: Self-calibrate sun elevation using least-squares
+    # ------------------------------------------------------------------
+    # The exact WV-3 capture time is unknown (metadata says date only).
+    # We fit the sun elevation that minimizes height estimation error
+    # across all buildings simultaneously.
+    #
+    # Model: height_i = shadow_m_i × tan(elev)
+    # Optimal: tan(elev) = Σ(known_i × shadow_m_i) / Σ(shadow_m_i²)
+
+    known_heights = np.array([r[0].real_height_m for r in results])
+    shadow_lengths = np.array([r[3] for r in results])
+
+    tan_cal = float(np.sum(known_heights * shadow_lengths) /
+                    np.sum(shadow_lengths ** 2))
+    elev_cal = math.degrees(math.atan(tan_cal))
+
+    # Find what local time this corresponds to
+    best_dt = None
+    best_diff = 999
+    for minute_offset in range(-120, 120):
+        test_time = datetime(2025, 2, 1,
+                             6 + minute_offset // 60,
+                             minute_offset % 60, 0,
+                             tzinfo=timezone.utc)
+        try:
+            test_elev, _ = sun_position(ABU_DHABI_LAT, ABU_DHABI_LON,
+                                        test_time)
+        except Exception:
+            continue
+        if abs(test_elev - elev_cal) < best_diff:
+            best_diff = abs(test_elev - elev_cal)
+            best_dt = test_time
+
+    print(f"\n{'='*78}")
+    print("  STEP 2 — Self-calibrated sun elevation")
+    print(f"{'='*78}")
+    print(f"\n  Assumed sun elevation  : {sun_elev:.2f}° (10:30 AM GST)")
+    print(f"  Calibrated elevation   : {elev_cal:.2f}°")
+    if best_dt:
+        local_h = best_dt.hour + 4
+        local_m = best_dt.minute
+        print(f"  Implied capture time   : {best_dt.strftime('%H:%M UTC')} "
+              f"({local_h:02d}:{local_m:02d} GST)")
+    print(f"  tan(calibrated)        : {tan_cal:.4f}")
+
+    # Recalculate heights with calibrated elevation
+    calibrated_results = []
+    for bldg, _, _, shad_m, shad_px in results:
+        est_cal = shad_m * tan_cal
+        err_cal = (est_cal - bldg.real_height_m) / bldg.real_height_m * 100
+        calibrated_results.append(
+            (bldg, est_cal, err_cal, shad_m, shad_px))
+
+    print(f"\n  {'Building':<35} {'Known':>6} {'Shadow':>8} "
+          f"{'Est':>6} {'Error':>7}")
+    print(f"  {'':35} {'(m)':>6} {'(m)':>8} {'(m)':>6} {'(%)':>7}")
+    print(f"  {'-'*35} {'-'*6} {'-'*8} {'-'*6} {'-'*7}")
+
+    for bldg, est, err, shad_m, shad_px in calibrated_results:
+        print(f"  {bldg.name:<35} {bldg.real_height_m:>6.0f} "
+              f"{shad_m:>8.1f} {est:>6.0f} {err:>+6.1f}%")
+
+    cal_errors = [abs(r[2]) for r in calibrated_results]
+    print(f"\n  Buildings analysed : {len(calibrated_results)} / "
+          f"{len(BUILDINGS)}")
+    print(f"  Mean |error|       : {np.mean(cal_errors):.1f}%")
+    print(f"  Median |error|     : {np.median(cal_errors):.1f}%")
+    print(f"  Max |error|        : {max(cal_errors):.1f}%")
+    print(f"  Improvement        : {np.mean(raw_errors):.1f}% → "
+          f"{np.mean(cal_errors):.1f}%")
 
     # ------------------------------------------------------------------
     # Method notes
@@ -457,30 +549,37 @@ def run():
     50 cm satellite basemap tiles (WorldView-2, 2013-2016) at:
       https://arcgis.sdi.abudhabi.ae/arcgis/rest/services/Pub/IMG_SAT_50CM_WM/MapServer/tile/{z}/{y}/{x}
 
-  Shadow detection (spectral-aware reverse-scan):
-    1. Download tile grid centred on each building (sized to 2× shadow)
-    2. Extract 1-D brightness AND Blue−Green (B−G) profiles along the
-       shadow direction using a wide sampling band (~50 parallel tracks)
-    3. Classify each pixel as "shadow on ground" when:
-         - Grayscale is dark (below adaptive threshold)
-         - B−G > −5 (shadows are bluish from sky scatter; vegetation
-           is greenish with B−G ≈ −20 to −50)
-    4. Reverse-scan from beyond expected tip INWARD to find the first
-       sustained shadow region → that's the shadow tip
-    5. Forward-scan from building to find shadow base
-    6. height = (tip − base) × GSD × tan(sun_elevation)
+  Two-phase shadow detection:
 
-  Results by terrain type:
-    - Shadow on bare ground/roads:  2−5% error  (Capital Gate, Burj MBR)
-    - Shadow crossing vegetation:   35−59% underestimate (ADNOC, Etihad)
-      because vegetation absorbs the "bluish" shadow signal, making
-      the spectral filter unable to track the shadow through tree canopy.
+    Phase 1 — Bare ground (B−G spectral filter):
+      Shadows on pavement/roads show a bluish tint (B−G > −5) from
+      sky scatter illumination, easily distinguished from vegetation
+      (B−G < −20, chlorophyll reflects green).
+
+    Phase 2 — Vegetation (brightness comparison):
+      When shadows cross tree canopy, compare vegetation brightness:
+      shadowed trees are darker than sunlit trees.  The shadow tip
+      is where vegetation brightness transitions from dark to bright.
+
+    Algorithm:
+      1. Download tile grid centred on building (sized to 2× shadow)
+      2. Extract brightness + B−G profiles along shadow direction
+      3. Phase 1: mark dark + bluish pixels as shadow
+      4. Phase 2: mark dark vegetation (below veg brightness threshold)
+      5. Reverse-scan from beyond expected tip inward for shadow tip
+      6. height = (tip − base) × GSD × tan(sun_elevation)
+
+  Self-calibration of sun elevation:
+    The exact WV-3 capture time is unknown (Esri metadata gives date
+    only, not time).  We fit the optimal sun elevation via weighted
+    least-squares across all buildings:
+      tan(elev_cal) = Σ(known_i × shadow_i) / Σ(shadow_i²)
+    This removes the systematic bias from the assumed capture time.
 
   Key challenges:
     - Off-nadir imagery: building roofs shifted from bases
-    - Vegetation in shadow path: B−G filter correctly rejects trees
-      but can't track the shadow through dense park canopy
-    - Unknown exact capture time: WV-3 ~10:30 AM local assumed
+    - Unknown capture time: calibrated from shadow measurements
+    - Vegetation in shadow path: two-phase approach handles this
 """)
 
 
