@@ -82,6 +82,7 @@ venv.bak/
 /backend/db/gs.db
 /backend/de421.bsp
 /backend/tools/.skyfield_data/
+/backend/tools/spacenet_data/
 /backend/server/version-info.json
 
 # Data directories (database, recordings, snapshots)
