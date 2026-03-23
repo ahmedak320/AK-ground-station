@@ -83,6 +83,8 @@ venv.bak/
 /backend/de421.bsp
 /backend/tools/.skyfield_data/
 /backend/tools/spacenet_data/
+/backend/tools/abudhabi_tiles/
+/backend/tools/abudhabi_diagnostics/
 /backend/server/version-info.json
 
 # Data directories (database, recordings, snapshots)
